@@ -6,6 +6,8 @@
 
 ## 发起与恢复
 
+本聊天有过 X 订阅、或恢复时不能确认 `cx3.` 来源，先用 `python -I -B scripts/subscription.py status` 对照原聊天回执。`route.py list` 也可能列出订阅的在途单。订阅占用的编号只按[订阅流程](subscriptions.md)处理，已结束订阅留下的待核对单也不能据此重发、建计划或补单。
+
 1. 新的普通长任务用 `python route.py new --long`。需按结果分类处理时用 `python route.py new --conditional`，用户补充资料时走下文的 `followup`。恢复时若未指定编号，用 `python route.py list` 对照原聊天的派单回执。长任务默认不返回问题正文。无法唯一匹配时先请用户确认任务号，不选最新一条。确定原编号 CID 后运行 `python route.py check CID`。定时检查另须先通过下文的 `tick`。无法确认归属就停止。
 2. 调 `get_conversation(conversation_id=CID)`。把返回的结构字段送给 `python route.py inspect CID`。脚本核对路由、收件地址和整条消息链。`cx2.` 要求 `route.mode=codex-job-v1`，`cx3.` 要求 `codex-job-v2`。不匹配就停，不降级或改投 Dot。
 3. 仅本轮新建且结果为 `empty` 时，将同一份元数据送给 `python route.py preflight CID`。仅当得到 `send` 才调用一次 `send_message`，使用脚本给出的原编号及 `.1` 消息号，设 `final=false`。只有补充资料的子单须原样传脚本的 `reply_to`，其他首发省略该字段。只发获准的公开问题，请 Grok 首答交付完整原帖链接、作者、时间、简短证据及局限。发送后回读该编号。遇到丢失确认、恢复时空记录或重复预留，都不要重发。

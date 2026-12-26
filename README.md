@@ -64,6 +64,48 @@ public posts. Two embeds were shorter than the original pages and both
 triggered the warning. A separate check with a mismatched handle reported a
 conflict. This small sample does not establish general retrieval accuracy.
 
+### Public X subscriptions in the 0.4.2 skill
+
+Use the [subscription workflow](skills/grok-x-research/references/subscriptions.md)
+when the user wants Codex to check an account repeatedly and report new matches
+in the original chat. An example request is shown below.
+
+> Use my Grok Bot to check public posts by @OpenAIDevs containing “Codex”.
+> Check in this chat every 30 minutes for six hours. Send at most eight
+> queries. Include only posts published after setup. Report verified new matches.
+
+This optional workflow uses the existing 0.4.0 bridge. The desktop
+[in-chat schedule](https://learn.chatgpt.com/docs/automations?surface=codex)
+drives checks. Each new query uses its own cx3 job. A check that picks up
+an outstanding answer sends no new query. Allow time for pickup before the
+deadline. A one-time request or permission to collect a delayed answer does
+not authorize recurring queries.
+
+Keep the computer and app running. Checks can consume Codex and Grok usage.
+Delivery depends on the desktop schedule, search coverage, X availability and
+the user's notification settings. Results can arrive late or be missed. An
+empty check makes no claim about all posts on X. There is no real-time feed,
+external delivery channel or change to Dot's separate MCP Events subscription.
+
+Monitoring starts at setup and includes the account's replies. Each query
+can return up to five candidate links. The client estimates post times from
+IDs, checks authors and IDs against X embeds, and looks for the optional
+keyword in visible text. Truncated embeds can miss a keyword. An explicitly
+authorized historical replay checks the same past window on each query and
+labels matches as historical.
+
+For a `ready` reply the client considers only bare post links on lines of
+their own. It discards surrounding plain text without acting on it.
+Embedded or extra URLs invalidate the entire reply. `NONE` must stand alone.
+An unexpected format stops the subscription for review.
+
+The client records each matching post ID once per subscription before
+reporting. An interruption can prevent display. There is no delivery receipt.
+Ask in the original chat for status and the last five recorded links before
+cleanup. If the device was offline or the schedule expired without a final
+check, return there to finish cleanup. Cancel in the same chat to stop local
+monitoring. An already running Grok request may still finish.
+
 ## Codex thread routing (cx1, since 0.2.0)
 
 The existing Dot event path stays enabled for ordinary conversations. An owner
