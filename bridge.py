@@ -1,4 +1,4 @@
-"""One-owner Grok Bot / Dot message bridge. Python 3.11+, standard library only."""
+"""One-owner Grok Bot / Dot / Codex message bridge. Python 3.11+, standard library only."""
 import base64
 import hashlib
 import hmac
@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
+
+VERSION = "0.2.0"
 
 
 def load_env(path=".env"):
@@ -46,6 +48,27 @@ def b64(value):
 
 class Rejected(Exception):
     pass
+
+
+# One owner, multiple logical return addresses. Never send a raw desktop thread
+# identifier to the Bot. Old IDs (including "cx-...") retain Dot semantics.
+CX_ROUTE = re.compile(r"cx1\.([0-9a-f]{24})\.[0-9a-f]{24}")
+CX_RECEIPT = re.compile(r"reply-(cx1\.[0-9a-f]{24}\.[0-9a-f]{24})\.[1-4]")
+
+
+def codex_address(cid):
+    match = CX_ROUTE.fullmatch(cid)
+    if match:
+        return "codex:" + match[1]
+    if cid.startswith("cx1."):
+        raise Rejected("Malformed Codex return address")
+    return None
+
+
+def owner_recipient(mid):
+    # Only explicit receipt IDs select a Codex mailbox. Event wakeups stay Dot-only.
+    match = CX_RECEIPT.fullmatch(mid)
+    return codex_address(match[1]) if match else "dot"
 
 
 def public_post(url, payload, headers):
@@ -124,7 +147,7 @@ class Bridge:
 
     def expire(self):
         self.db.execute("UPDATE conversations SET state='expired' WHERE state='active' AND expires<?", (time.time(),))
-        self.db.execute("UPDATE messages SET status='expired' WHERE status='queued' AND conversation_id IN (SELECT id FROM conversations WHERE state='expired')")
+        self.db.execute("UPDATE messages SET status='expired' WHERE status IN ('queued','awaiting_pickup') AND conversation_id IN (SELECT id FROM conversations WHERE state='expired')")
 
     def send(self, sender, args):
         with self.lock:
@@ -138,6 +161,19 @@ class Bridge:
             if not isinstance(final, bool):
                 raise Rejected("final must be boolean")
             parent_id = args.get("reply_to")
+            address = codex_address(cid)
+            if address:
+                if sender == "grok":
+                    if not parent_id or mid != "reply-" + parent_id or not CX_RECEIPT.fullmatch(mid):
+                        raise Rejected("Grok must reply to a specific Codex request")
+                elif sender == "dot":
+                    # The owner authenticates once via MCP. Opt in with an exact pair
+                    # of IDs. An accidentally mixed pair cannot select another job.
+                    sender = address
+                else:
+                    raise Rejected("Unknown sender")
+            elif mid.startswith(("cx1.", "reply-cx1.")):
+                raise Rejected("Codex message requires its matching conversation")
             existing = self.message(mid)
             if existing:
                 if (existing["conversation_id"], existing["sender"], existing["text"], existing["reply_to"], bool(existing["final"])) != (cid, sender, text, parent_id, final):
@@ -146,6 +182,7 @@ class Bridge:
                 return {**existing, "duplicate": True}
             conv = self.db.execute("SELECT * FROM conversations WHERE id=?", (cid,)).fetchone()
             parent = self.message(parent_id) if parent_id else None
+            count = 0
             if conv:
                 if conv["state"] != "active":
                     raise Rejected("Conversation " + conv["state"])
@@ -162,22 +199,34 @@ class Bridge:
                     raise Rejected("Maximum 4 rounds / 8 alternating messages reached")
             elif parent_id:
                 raise Rejected("Unknown conversation")
-            recipient = "grok" if sender == "dot" else "dot"
-            sub = self.db.execute("SELECT * FROM subscriptions WHERE active=1 AND expires>? ORDER BY rowid DESC LIMIT 1", (time.time(),)).fetchone()
-            if not sub:
-                raise Rejected("Dot must subscribe before starting a conversation")
-            if not os.environ.get("GROK_WEBHOOK_URL") or not os.environ.get("GROK_WEBHOOK_KEY"):
+            if address:
+                if sender == address and mid != f"{cid}.{1 + count // 2}":
+                    raise Rejected("Use the next message ID for this Codex conversation")
+                if sender == "grok" and parent["sender"] != address:
+                    raise Rejected("Mismatched Codex return address")
+            recipient = (address or "dot") if sender == "grok" else "grok"
+            pickup = address is not None and recipient == address
+            sub = None
+            if not address:
+                sub = self.db.execute("SELECT * FROM subscriptions WHERE active=1 AND expires>? ORDER BY rowid DESC LIMIT 1", (time.time(),)).fetchone()
+                if not sub:
+                    raise Rejected("Dot must subscribe before starting a conversation")
+            if not pickup and (not os.environ.get("GROK_WEBHOOK_URL") or not os.environ.get("GROK_WEBHOOK_KEY")):
                 raise Rejected("Grok webhook is not configured")
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 if not conv:
                     self.db.execute("INSERT INTO conversations VALUES(?,?,?)", (cid, "active", time.time() + int(os.getenv("CONVERSATION_TIMEOUT_SECONDS", "900"))))
                 self.db.execute("INSERT INTO messages(id,conversation_id,sender,recipient,text,reply_to,sent_at,status,final,delivery_url,subscription_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                                (mid, cid, sender, recipient, text, parent_id, utc(), "queued", int(final), sub["url"], sub["id"]))
+                                (mid, cid, sender, recipient, text, parent_id, utc(),
+                                 "awaiting_pickup" if pickup else "queued", int(final),
+                                 sub["url"] if sub else None, sub["id"] if sub else None))
                 if parent:
                     self.db.execute("UPDATE messages SET processed_at=?,status='replied' WHERE id=?", (utc(), parent_id))
                     self.audit(parent_id, "agent_replied", mid)
                 self.audit(mid, "service_received")
+                if pickup:
+                    self.audit(mid, "codex_reply_ready")
                 self.db.execute("COMMIT")
             except BaseException:
                 self.db.execute("ROLLBACK")
@@ -219,7 +268,7 @@ class Bridge:
     def stop(self, cid):
         with self.lock:
             self.db.execute("UPDATE conversations SET state='stopped' WHERE id=? AND state='active'", (cid,))
-            self.db.execute("UPDATE messages SET status='stopped' WHERE conversation_id=? AND status='queued'", (cid,))
+            self.db.execute("UPDATE messages SET status='stopped' WHERE conversation_id=? AND status IN ('queued','awaiting_pickup')", (cid,))
             self.audit(None, "conversation_stopped", cid)
             return {"conversation_id": cid, "stopped": True}
 
@@ -229,7 +278,12 @@ class Bridge:
             conv = self.db.execute("SELECT * FROM conversations WHERE id=?", (cid,)).fetchone()
             ids = self.db.execute("SELECT id FROM messages WHERE conversation_id=? ORDER BY rowid", (cid,)).fetchall()
             audit = self.db.execute("SELECT * FROM audit WHERE message_id IN (SELECT id FROM messages WHERE conversation_id=?) OR (stage='conversation_stopped' AND detail=?) ORDER BY seq", (cid, cid)).fetchall()
-            return {"conversation": dict(conv) if conv else None, "messages": [self.message(r[0]) for r in ids], "audit": [dict(r) for r in audit]}
+            result = {"conversation": dict(conv) if conv else None, "messages": [self.message(r[0]) for r in ids], "audit": [dict(r) for r in audit]}
+            address = codex_address(cid)
+            if address:
+                # Supports a read-only preflight before the client sends anything.
+                result["route"] = {"mode": "codex-pickup-v1", "recipient": address}
+            return result
 
     def event_post(self, sub, payload, eid):
         body = encoded(payload)
@@ -295,10 +349,15 @@ class Bridge:
             if conv[0] != "active":
                 self.db.execute("UPDATE messages SET status='stopped' WHERE id=?", (mid,))
                 return True
-            sub = self.db.execute("SELECT * FROM subscriptions WHERE id=? AND active=1 AND expires>?", (row["subscription_id"], time.time())).fetchone()
-            if not sub:
-                self.db.execute("UPDATE messages SET status='failed',error='Dot subscription unavailable' WHERE id=?", (mid,))
-                return True
+            if row["sender"].startswith("codex:"):
+                if row["recipient"] != "grok" or row["sender"] != codex_address(row["conversation_id"]):
+                    self.db.execute("UPDATE messages SET status='failed',error='Invalid Codex route' WHERE id=?", (mid,))
+                    return True
+            else:
+                sub = self.db.execute("SELECT * FROM subscriptions WHERE id=? AND active=1 AND expires>?", (row["subscription_id"], time.time())).fetchone()
+                if not sub or row["recipient"] not in ("dot", "grok"):
+                    self.db.execute("UPDATE messages SET status='failed',error='Dot subscription unavailable' WHERE id=?", (mid,))
+                    return True
             self.db.execute("UPDATE messages SET status='dispatching',attempts=attempts+1 WHERE id=?", (mid,))
             self.audit(mid, "dispatch_started")
             message = self.message(mid)
@@ -418,7 +477,7 @@ class Handler(BaseHTTPRequestHandler):
             print('discovery GET', path, flush=True)
         try:
             if path == "/health":
-                return self.respond({"service": "grok-dot-bridge", "version": "0.1.0"})
+                return self.respond({"service": "grok-dot-bridge", "version": VERSION})
             if path.startswith("/.well-known/oauth-protected-resource"):
                 return self.respond({"resource": b.base+"/mcp", "authorization_servers": [b.base], "scopes_supported": ["bridge"]})
             if path == "/.well-known/oauth-authorization-server":
@@ -530,9 +589,9 @@ class Handler(BaseHTTPRequestHandler):
             method, params = args.get("method"), args.get("params", {})
             try:
                 if method == "server/discover":
-                    result = {"resultType": "complete", "supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}, "events": {}}, "serverInfo": {"name": "grok-dot-bridge", "version": "0.1.0"}}
+                    result = {"resultType": "complete", "supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}, "events": {}}, "serverInfo": {"name": "grok-dot-bridge", "version": VERSION}}
                 elif method == "initialize":
-                    result = {"protocolVersion": "2026-07-28", "capabilities": {"tools": {}, "events": {}}, "serverInfo": {"name": "grok-dot-bridge", "version": "0.1.0"}}
+                    result = {"protocolVersion": "2026-07-28", "capabilities": {"tools": {}, "events": {}}, "serverInfo": {"name": "grok-dot-bridge", "version": VERSION}}
                 elif method in ("ping", "notifications/initialized"):
                     result = {}
                 elif method == "tools/list":
@@ -557,9 +616,11 @@ class Handler(BaseHTTPRequestHandler):
                     if name == "send_message":
                         value = b.send("dot", arguments)
                     elif name == "claim_message":
-                        value = b.receive("dot") if arguments["message_id"] == "" else b.claim("dot", arguments["message_id"])
+                        mid = arguments["message_id"]
+                        value = b.receive("dot") if mid == "" else b.claim(owner_recipient(mid), mid)
                     elif name == "complete_message":
-                        value = b.finish("dot", arguments["message_id"])
+                        mid = arguments["message_id"]
+                        value = b.finish(owner_recipient(mid), mid)
                     elif name == "stop_conversation":
                         value = b.stop(arguments["conversation_id"])
                     else:

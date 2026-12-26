@@ -1,0 +1,4 @@
+interface:
+  display_name: "Grok 推特调研"
+  short_description: "通过已有 Grok Bot 查询公开 X 原帖，核对来源并把结果带回当前 Codex 会话"
+  default_prompt: "用 $grok-x-research 请我的 Grok Bot 查公开 X 原帖，给出可核对的原帖链接、时间和中文摘要。"

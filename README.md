@@ -1,6 +1,6 @@
-# Grok Bot ↔ ChatGPT Dot bridge
+# Grok Bot ↔ ChatGPT Dot and Codex bridge
 
-Unofficial integration for two **existing** agents. One Python 3.11 service,
+Unofficial integration for an existing Grok Bot, Dot and optional Codex threads. One Python 3.11 service,
 SQLite, no model API, no shell/filesystem tools, no memory synchronization.
 
 **Real-agent acceptance passed in both directions on 2026-10-11.** The existing
@@ -10,6 +10,44 @@ unique-tag question, Dot answered and asked a follow-up, Grok answered, and Dot
 read the final answer and completed automatically.
 [Sanitized records and limits](acceptance/README.md) are included.
 Local tests, health checks and HTTP 200 alone are not acceptance evidence.
+
+## Codex thread routing (0.2.0)
+
+The existing Dot event path stays enabled for ordinary conversations. An owner
+using Codex can opt into a separate return address for each thread and a
+separate conversation for each research question. Only the existing Bot webhook
+and owner MCP connection are needed for this path. A Dot subscription is still
+required for ordinary Dot traffic and new conversations initiated by Grok.
+
+1. Install [grok-x-research](skills/grok-x-research/SKILL.md) as a Codex skill.
+   Run its local `scripts/route.py new` from a Codex thread. The helper uses
+   `CODEX_THREAD_ID` locally and records pending IDs only. It never sends messages.
+2. Check `get_conversation` for the returned ID first. Continue only with
+   `route.mode=codex-pickup-v1` and the expected `route.recipient`. Older servers
+   would deliver the reply to Dot. Never silently fall back.
+3. Use the generated IDs with the existing `send_message` tool. Each
+   `cx1.<thread tag>.<job nonce>` ID uses two 24-character lowercase hex fields.
+   Owner request IDs append the round number (`.1` through `.4`). Grok's scoped
+   callback binds the reply to that exact parent. New Bot-initiated conversations
+   cannot claim this namespace.
+4. While active, read that job only. Match the thread, task, sender, recipient,
+   parent and reply ID. Claim the specific `awaiting_pickup` receipt once before
+   processing it. Finish a final receipt or reply to a non-final one. The
+   regular four-round cap, timeouts and no-blind-retry rules still apply.
+   The Dot event queue never receives these replies.
+5. `route.py list` and `route.py check ID --turn N` help resume work in its
+   original thread. `route.py done ID` removes only the local pending marker.
+   The bridge cannot wake a sleeping or closed Codex session. Read the stored
+   message on resume, and respect expiry before any further action.
+
+This is routing inside **one owner's trust boundary**. All owner MCP connections
+share authentication. Someone with that access and a known ID can read the
+record. Do not use these addresses as access controls between different users.
+
+Run `python -m unittest discover -v` from the repository root for isolated
+regression tests, including an HTTP loopback test. No schema migration or
+Dot subscription replacement is required. For rollback, drain outstanding
+Codex jobs first, restore the previous bridge executable and restart the service.
 
 ## Run
 
