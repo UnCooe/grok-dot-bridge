@@ -36,9 +36,25 @@ def utc(t):
     return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="milliseconds")
 
 
+def track_live(s, overlap=0):
+    # With older rows only the current start is known. Never look behind that
+    # boundary or invent counters for windows processed before the upgrade.
+    s.update(overlap_minutes=overlap, stats=dict(
+        tracking_from=s["start"], cursor=s["start"], settled_checks=0,
+        notification_decisions=0, duplicates=0, late_matches=0,
+        risks=[], last_window=None))
+
+
+def flag(s, risk):
+    risks = s["stats"]["risks"]
+    if risk not in risks:
+        risks.append(risk)
+
+
 def create(data, approved, now, tag):
     require(approved and isinstance(data, dict) and
-            set(data) <= {"account", "keyword", "start", "end", "until", "interval_minutes", "max_checks"})
+            set(data) <= {"account", "keyword", "start", "end", "until", "interval_minutes",
+                          "max_checks", "overlap_minutes"})
     account = data["account"].removeprefix("@")
     keyword = data.get("keyword", "")
     require(re.fullmatch("[a-zA-Z0-9_]{1,15}", account) and account.lower() != "i" and
@@ -50,15 +66,21 @@ def create(data, approved, now, tag):
     replay = "start" in data or "end" in data
     if replay:
         start, end = data["start"], data["end"]
-        require(type(start) is type(end) is int and 0 < start < end <= now and end-start <= WEEK)
+        require("overlap_minutes" not in data and type(start) is type(end) is int and
+                0 < start < end <= now and end-start <= WEEK)
     else:
-        require(now+60*interval < until)
+        overlap = data.get("overlap_minutes", interval)
+        # A live query needs both a first dispatch and a subsequent pickup tick.
+        require(type(overlap) is int and 0 <= overlap <= interval and now+2*60*interval < until)
     sid = "xs." + tag + "." + secrets.token_hex(12)
-    return dict(sid=sid, name="Grok X " + sid[-12:], status="pending", reason=None, plan_id=None,
-                mode="replay" if replay else "live", account=account, keyword=keyword, until=until,
-                interval_minutes=interval, max_checks=limit, checks=0, next_check=now if replay else now+60*interval,
-                conversation_id=None, phase="idle", seen=[], start=start if replay else math.ceil(now*1000)/1000,
-                end=end if replay else None)
+    s = dict(sid=sid, name="Grok X " + sid[-12:], status="pending", reason=None, plan_id=None,
+             mode="replay" if replay else "live", account=account, keyword=keyword, until=until,
+             interval_minutes=interval, max_checks=limit, checks=0, next_check=now if replay else now+60*interval,
+             conversation_id=None, phase="idle", seen=[], start=start if replay else math.ceil(now*1000)/1000,
+             end=end if replay else None)
+    if not replay:
+        track_live(s, overlap)
+    return s
 
 
 def question(s):
@@ -71,7 +93,7 @@ def question(s):
 
 
 def output(s, action, **extra):
-    return {**{k:v for k,v in s.items() if k not in ("seen", "candidates", "started", "receipt")},
+    return {**{k:v for k,v in s.items() if k not in ("seen", "candidates", "counts", "started", "receipt")},
             "action":action, **extra}
 
 
@@ -80,6 +102,13 @@ def stop(s, reason):
     # become an ordinary long job after cancellation or local cleanup.
     if cid := s["conversation_id"]:
         (route.location()[1]/(cid+".closed")).touch(mode=0o600)
+    if s["mode"] == "live" and s["status"] != "stopped":
+        if reason == "insufficient_time":
+            flag(s, reason)
+        end = min(time.time(), s["until"])
+        if s["stats"]["cursor"] < end:
+            flag(s, "unsettled_tail")
+            s["stats"]["unsettled_until"] = end
     s.update(status="stopped", reason=reason)
     return output(s, "stop")
 
@@ -102,6 +131,8 @@ def transaction(sid=None):
         row = db.execute("SELECT state FROM watch WHERE id=1").fetchone()
         s = json.loads(row[0]) if row else {}
         require(sid is None or s.get("sid") == sid)
+        if s.get("mode") == "live" and "stats" not in s:
+            track_live(s)
         if s and s["status"] != "stopped" and expired(s):
             stop(s, "expired")
         before = row[0] if row else None
@@ -118,8 +149,26 @@ def busy(s, now):
     return output(s, "wait")
 
 
+def no_pickup_tick(s, now):
+    return s["mode"] == "live" and now+60*s["interval_minutes"] >= s["until"]
+
+
+def live_window(s, now):
+    # One query covers the full gap plus a bounded indexing delay. Never
+    # generate a burst of catch-up jobs after an offline period.
+    stats = s["stats"]
+    cursor = stats["cursor"]
+    end = int(now*1000)/1000
+    require(cursor < end and (s["end"] is None or s["end"] <= end))
+    s.update(start=max(stats["tracking_from"], cursor-60*s["overlap_minutes"]), end=end)
+    if end-cursor >= 3*60*s["interval_minutes"]:
+        flag(s, "long_window")
+
+
 def tick(s, plan, now):
     require(plan == s["plan_id"])
+    if s["phase"] in ("idle", "preflight") and no_pickup_tick(s, now):
+        return stop(s, "insufficient_time")
     if s["conversation_id"]:
         # A second caller may poll, but cannot reissue a claim or a notification.
         if s["phase"] in ("claiming", "checking"):
@@ -130,9 +179,7 @@ def tick(s, plan, now):
     if now < s["next_check"]:
         return output(s, "wait")
     if s["mode"] == "live":
-        # Continue from the last confirmed window even after a missed tick.
-        s["end"] = int(now*1000)/1000
-        require(s["start"] < s["end"])
+        live_window(s, now)
     info = route.job("new", conditional=True)
     s.update(conversation_id=info["conversation_id"], phase="preflight", checks=s["checks"]+1)
     return output(s, "preflight")
@@ -158,6 +205,13 @@ def inspect(s, cid, data, now):
     result = route.decide("inspect", cid, data)
     action = result["action"]
     if phase == "preflight":
+        now = time.time()  # A suspended preflight may have resumed near the deadline.
+        if now >= s["until"]:
+            return stop(s, "expired")
+        if no_pickup_tick(s, now):
+            return stop(s, "insufficient_time")
+        if s["mode"] == "live":
+            live_window(s, now)
         require(action == "empty" and route.decide("preflight", cid, data)["action"] == "send")
         s.update(phase="sent", next_check=now+60*s["interval_minutes"])
         return output(s, "send", text=question(s), message_id=cid+".1", final=False)
@@ -175,9 +229,13 @@ def inspect(s, cid, data, now):
     return stop(s, "interrupted_claim" if action == "claimed" else "delivery_stopped")
 
 
+def post_time(number):
+    return ((int(number) >> 22) + 1288834974657) / 1000
+
+
 def eligible(s, number):
     # X Snowflake time bounds the query. Identity still needs X verification.
-    stamp = ((int(number) >> 22) + 1288834974657) / 1000
+    stamp = post_time(number)
     return s["start"] <= stamp < s["end"] and stamp <= time.time()
 
 
@@ -225,18 +283,25 @@ def extract(text):
 
 def candidates(s, data):
     urls, none = data["urls"], data.get("none", False)
-    if none is True and urls == []:
-        return []
-    if none is not False or not isinstance(urls, list) or not 1 <= len(urls) <= MAX_POSTS:
+    empty = none is True and urls == []
+    if not empty and (none is not False or not isinstance(urls, list) or not 1 <= len(urls) <= MAX_POSTS):
         return None
-    result = []
+    result, duplicates = [], set()
     for url in urls:
         try:
             handle, number = check_post.post(url)
         except ValueError:
             return None
-        if handle == s["account"].lower() and eligible(s, number) and number not in result + s["seen"]:
+        if handle != s["account"].lower() or not eligible(s, number):
+            continue
+        if number in s["seen"]:
+            duplicates.add(number)
+        elif number not in result:
             result.append(number)
+    if s["mode"] == "live":
+        s["counts"] = dict(candidates=len(urls), duplicates=len(duplicates))
+        if len(urls) == MAX_POSTS:
+            flag(s, "candidate_limit")
     return result
 
 
@@ -272,7 +337,7 @@ def completed(s, cid, data):
 def clear_current(s, cid):
     route.job("done", cid)
     s.update(phase="idle", conversation_id=None)
-    for key in ("candidates", "outcome", "started", "receipt"):
+    for key in ("candidates", "counts", "outcome", "started", "receipt"):
         s.pop(key, None)
 
 
@@ -301,6 +366,25 @@ def verify(s, number):
     if s["keyword"].casefold() not in body.casefold():
         return None if item.get("warning") else False
     return item["url"]
+
+
+def record_window(s, hits, unverified, now):
+    # Count decisions at commit time. The host may still fail to display one.
+    stats = s["stats"]
+    # An older client may already have claimed this job without counting links.
+    counts = s.get("counts", dict(candidates=None, duplicates=None))
+    stamps = [post_time(number) for number in hits]
+    late = sum(t < stats["cursor"] for t in stamps)
+    stats["settled_checks"] += 1
+    stats["notification_decisions"] += int(bool(hits))
+    stats["late_matches"] += late
+    stats["duplicates"] += counts["duplicates"] or 0
+    stats["last_window"] = dict(
+        start=s["start"], end=s["end"], settled_at=now, matches=len(hits),
+        late_matches=late, unverified=unverified, **counts,
+        decision_lag_seconds=[round(now-t, 3) for t in stamps])
+    if not unverified:
+        stats["cursor"] = s["end"]
 
 
 def settle(sid, cid, data):
@@ -336,12 +420,17 @@ def settle(sid, cid, data):
         if expired(s):
             return stop(s, s["reason"] or "expired")
         require(s["phase"] == "checking" and s["conversation_id"] == cid)
+        now = time.time()
+        if s["mode"] == "live":
+            record_window(s, hits, unverified, now)
         clear_current(s, cid)
         s["seen"].extend(hits)
         if unverified:
             stop(s, "verification_incomplete")
         elif s["checks"] >= s["max_checks"]:
             stop(s, "limit")
+        elif no_pickup_tick(s, now):
+            stop(s, "insufficient_time")
         elif s["mode"] == "live":
             s.update(start=s["end"], end=None)
         action = "notify" if hits else "stop" if unverified else "quiet"

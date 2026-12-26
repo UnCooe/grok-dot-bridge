@@ -64,22 +64,23 @@ public posts. Two embeds were shorter than the original pages and both
 triggered the warning. A separate check with a mismatched handle reported a
 conflict. This small sample does not establish general retrieval accuracy.
 
-### Public X subscriptions in the 0.4.2 skill
+### Public X subscriptions in the 0.4.3 skill
 
 Use the [subscription workflow](skills/grok-x-research/references/subscriptions.md)
 when the user wants Codex to check an account repeatedly and report new matches
 in the original chat. An example request is shown below.
 
-> Use my Grok Bot to check public posts by @OpenAIDevs containing “Codex”.
+> Use my Grok Bot to check public posts by @Example containing “release”.
 > Check in this chat every 30 minutes for six hours. Send at most eight
 > queries. Include only posts published after setup. Report verified new matches.
 
 This optional workflow uses the existing 0.4.0 bridge. The desktop
 [in-chat schedule](https://learn.chatgpt.com/docs/automations?surface=codex)
 drives checks. Each new query uses its own cx3 job. A check that picks up
-an outstanding answer sends no new query. Allow time for pickup before the
-deadline. A one-time request or permission to collect a delayed answer does
-not authorize recurring queries.
+an outstanding answer sends no new query. New live subscriptions need more
+than two check intervals before the deadline. With one interval or less
+remaining, the client stops starting new jobs and can still collect a pending
+reply before expiry. A single query or pickup authorizes no recurring work.
 
 Keep the computer and app running. Checks can consume Codex and Grok usage.
 Delivery depends on the desktop schedule, search coverage, X availability and
@@ -94,17 +95,27 @@ keyword in visible text. Truncated embeds can miss a keyword. An explicitly
 authorized historical replay checks the same past window on each query and
 labels matches as historical.
 
+For a new live subscription, the next search includes the time since the
+last checked boundary and, by default, one previous check interval. This
+can catch posts indexed late. The start never precedes subscription setup.
+After an offline gap, one query covers the elapsed time. Existing 0.4.2
+subscriptions keep zero overlap when upgraded. A fixed historical replay
+keeps its original bounds.
+
 For a `ready` reply the client considers only bare post links on lines of
 their own. It discards surrounding plain text without acting on it.
 Embedded or extra URLs invalidate the entire reply. `NONE` must stand alone.
 An unexpected format stops the subscription for review.
 
-The client records each matching post ID once per subscription before
-reporting. An interruption can prevent display. There is no delivery receipt.
-Ask in the original chat for status and the last five recorded links before
-cleanup. If the device was offline or the schedule expired without a final
-check, return there to finish cleanup. Cancel in the same chat to stop local
-monitoring. An already running Grok request may still finish.
+The client records each matching post ID once per subscription and groups
+new hits in one alert per check. Before cleanup, ask in the original chat
+for status and the last five recorded links. For live checks, the local
+summary includes the most recent window, duplicates, late matches and
+estimated time from publication to the notification decision. An interruption
+can prevent delivery. The summary flags long gaps, full candidate lists and
+unsettled time at the end of a watch. It cannot prove complete coverage.
+Return to the original chat for cleanup if the schedule expired offline.
+Cancel there to stop local monitoring. A running Grok request may still finish.
 
 ## Codex thread routing (cx1, since 0.2.0)
 

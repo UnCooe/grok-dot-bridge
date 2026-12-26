@@ -145,6 +145,12 @@ class SubscriptionTests(unittest.TestCase):
         self.sid = a["sid"]
         self.assertEqual(sub.run("bind",self.sid,plan=PLAN)["action"],"bound")
 
+    def live(self, **params):
+        self.plan.pop("start",None)
+        self.plan.pop("end",None)
+        self.plan.update(params)
+        self.start()
+
     def tick(self):
         return sub.run("tick",self.sid,plan=PLAN)
 
@@ -234,8 +240,201 @@ class SubscriptionTests(unittest.TestCase):
         result = sub.run("settle",self.sid,cid=cid,data=history)
         self.assertEqual(result["urls"],[status_url(NOW)])
         second = self.tick()
-        self.assertEqual((second["start"], second["end"]),(NOW+120,self.now))
+        self.assertEqual((second["start"], second["end"]),(NOW,self.now))
+        self.assertEqual(second["stats"]["cursor"],NOW+120)
+        self.assertEqual(second["stats"]["risks"],["long_window"])
         self.assertEqual(second["checks"],2)
+        self.assertEqual(self.tick()["conversation_id"],second["conversation_id"])
+        self.assertEqual(len(self.posts),1)
+
+    def test_overlap_bounds_and_unchanged_replay_contract(self):
+        with self.assertRaises(ValueError):
+            sub.run("create",approved=True,data={**self.plan,"overlap_minutes":0})
+        self.start()
+        first = self.check([],none=True)
+        self.assertNotIn("stats",first)
+        self.assertNotIn("overlap_minutes",first)
+        self.assertEqual((first["start"],first["end"]),(NOW-3600,NOW))
+        sub.run("cancel",self.sid)
+        self.clear()
+        live = {k:v for k,v in self.plan.items() if k not in ("start","end")}
+        for bad in (dict(until=NOW+240),dict(overlap_minutes=-1),dict(overlap_minutes=True),
+                    dict(overlap_minutes=3),dict(overlap_minutes=1.0),dict(overlap_minutes=None)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                sub.run("create",approved=True,data={**live,**bad})
+        for minutes in (0,1):
+            self.now = NOW
+            self.live(overlap_minutes=minutes)
+            self.now += 120
+            self.check([],none=True)
+            self.now += 120
+            edge = NOW+120-minutes*60
+            last = self.check([status_url(edge-1),status_url(edge),status_url(NOW+240)])
+            self.assertEqual(last["urls"],[status_url(edge)])
+            self.assertEqual(last["stats"]["last_window"]["start"],edge)
+            self.assertIn(sub.utc(edge),self.posts[-1]["text"])
+            self.clear()
+
+    def test_live_catches_delayed_indexing_and_deduplicates_after_restart(self):
+        self.now = NOW+0.0005
+        self.live(max_checks=3)
+        self.now = NOW+121
+        old,late,new = map(status_url,[NOW+1,NOW+120,NOW+121])
+        first = self.check([status_url(NOW),old,new])
+        self.assertEqual(first["urls"],[old])
+        self.assertEqual((first["overlap_minutes"],first["stats"]["tracking_from"]),(2,NOW+0.001))
+        self.assertEqual(first["stats"]["cursor"],NOW+121)
+        self.assertEqual(first["stats"]["last_window"]["decision_lag_seconds"],[120])
+        self.now += 240
+        second = self.check([old,old,late,new,status_url(self.now)])
+        self.assertEqual(second["urls"],[late,new])
+        self.assertEqual(self.lookup.call_count,3)
+        self.assertIn(sub.utc(NOW+1),self.posts[-1]["text"])
+        self.assertNotIn(old,self.posts[-1]["text"])
+        other = subprocess.check_output([sys.executable,"-I","-B",str(SCRIPT),"status",self.sid])
+        metrics = json.loads(other)["stats"]
+        self.assertEqual(second["stats"],metrics)
+        self.assertEqual(metrics["risks"],["candidate_limit"])
+        self.assertEqual(metrics["last_window"],dict(
+            start=NOW+1,end=self.now,settled_at=self.now,matches=2,candidates=5,
+            late_matches=1,duplicates=1,unverified=0,decision_lag_seconds=[241,240]))
+        self.assertEqual(metrics["settled_checks"],2)
+        self.assertEqual(metrics["duplicates"],1)
+        self.assertEqual(metrics["late_matches"],1)
+        self.assertEqual(metrics["notification_decisions"],2)
+        self.now += 120
+        # The overlap moved forward. A much older post is no longer eligible.
+        third = self.check([old,new,status_url(NOW+239)])
+        self.assertEqual((third["action"],third["reason"]),("quiet","limit"))
+        self.assertEqual(third["stats"]["last_window"]["start"],NOW+241)
+        self.assertEqual(third["stats"]["notification_decisions"],2)
+        self.assertEqual(third["stats"]["cursor"],self.now)
+        self.assertEqual(third["stats"]["settled_checks"],3)
+        self.assertEqual(self.lookup.call_count,3)
+        self.assertEqual(len(self.posts),3)
+        self.clear()
+
+    def test_live_none_then_delayed_post_and_incomplete_verification(self):
+        self.live()
+        self.now += 120
+        initial = self.check([],none=True)
+        self.assertEqual(initial["stats"]["last_window"]["candidates"],0)
+        self.now += 120
+        late,unknown = status_url(NOW+119),status_url(NOW+180)
+        self.lookup.side_effect = [confirmed(late),{"state":"unverified"}]
+        partial = self.check([late,unknown])
+        self.assertEqual((partial["action"],partial["reason"]),("notify","verification_incomplete"))
+        self.assertEqual(partial["urls"],[late])
+        stats = partial["stats"]
+        self.assertEqual(stats["late_matches"],1)
+        self.assertEqual(stats["notification_decisions"],1)
+        self.assertEqual(stats["last_window"]["unverified"],1)
+        self.assertEqual(stats["cursor"],NOW+120)
+        self.assertIn("unsettled_tail",stats["risks"])
+        self.assertEqual(stats["unsettled_until"],NOW+240)
+        self.assertEqual(self.tick()["stats"],stats)
+
+    def test_deadline_guard_rechecks_before_new_send_but_allows_pickup(self):
+        self.live(until=NOW+241)
+        self.now += 121
+        blocked = self.tick()
+        self.assertEqual((blocked["action"],blocked["reason"],blocked["checks"]),("stop","insufficient_time",0))
+        self.assertIsNone(blocked["conversation_id"])
+        self.assertIn("insufficient_time",blocked["stats"]["risks"])
+        self.clear()
+        self.now = NOW
+        self.live()
+        self.now += 120
+        cid = self.tick()["conversation_id"]
+        real = sub.route.decide
+
+        def suspended(action,*args):
+            result = real(action,*args)
+            self.now = NOW+121
+            return result
+
+        with patch.object(sub.route,"decide",side_effect=suspended):
+            self.assertEqual(self.inspect(cid)["reason"],"insufficient_time")
+        self.assertFalse((sub.route.location()[1]/(cid+".sent")).exists())
+        sub.run("release",self.sid,cid=cid,data=self.bridge.history(cid))
+        self.assertEqual(len(self.posts),0)
+        self.clear()
+        self.now = NOW
+        self.live(max_checks=1)
+        self.now += 120
+        cid = self.submit()
+        self.now += 120
+        self.assertEqual(self.tick()["action"],"poll")
+        history = self.receive(cid,[status_url(NOW+10)])
+        done = sub.run("settle",self.sid,cid=cid,data=history)
+        self.assertEqual((done["action"],done["reason"]),("notify","limit"))
+        self.assertEqual(done["stats"]["cursor"],NOW+120)
+        self.assertEqual(done["stats"]["unsettled_until"],NOW+240)
+        self.assertEqual(done["stats"]["last_window"]["decision_lag_seconds"],[230])
+        self.assertEqual(len(self.posts),1)
+
+    def test_sleep_after_reservation_extends_only_the_unsent_live_window(self):
+        self.live(max_checks=1)
+        self.now += 120
+        cid = self.tick()["conversation_id"]
+        self.now += 3600
+        self.assertEqual(self.submit(),cid)
+        end = self.now
+        self.assertIn(sub.utc(end), self.posts[0]["text"])
+        self.now += 180
+        self.assertEqual(self.tick()["end"],end)
+        history = self.receive(cid,[status_url(end-1),status_url(end)])
+        done = sub.run("settle",self.sid,cid=cid,data=history)
+        self.assertEqual(done["urls"],[status_url(end-1)])
+        self.assertEqual(done["stats"]["cursor"],end)
+        self.assertIn("long_window",done["stats"]["risks"])
+        self.assertEqual((done["checks"],len(self.posts)),(1,1))
+
+    def test_last_pickup_ends_watch_without_losing_notification_or_quiet(self):
+        for urls in ([status_url(NOW+20)],[]):
+            self.now = NOW
+            self.live(until=NOW+300)
+            self.now += 120
+            cid = self.submit()
+            self.now += 60
+            history = self.receive(cid,urls,none=not urls)
+            result = sub.run("settle",self.sid,cid=cid,data=history)
+            self.assertEqual(result["action"],"notify" if urls else "quiet")
+            self.assertEqual(result["urls"],urls)
+            self.assertEqual((result["status"],result["reason"]),("stopped","insufficient_time"))
+            self.assertEqual(result["stats"]["last_window"]["end"],NOW+120)
+            self.assertEqual(result["stats"]["unsettled_until"],NOW+180)
+            self.assertEqual(self.tick()["action"],"stop")
+            self.clear()
+
+    def test_live_legacy_job_does_not_expand_the_previous_window(self):
+        self.live(max_checks=3)
+        self.now += 120
+        cid = self.submit()
+        history = self.receive(cid,[status_url(NOW+1)])
+        # A v0.4.2 process could have left a valid acknowledgement pending.
+        with sub.transaction(self.sid) as s:
+            for key in ("stats","overlap_minutes","counts"):
+                s.pop(key)
+        first = sub.run("settle",self.sid,cid=cid,data=history)
+        self.assertEqual((first["overlap_minutes"],first["action"]),(0,"notify"))
+        self.assertIsNone(first["stats"]["last_window"]["candidates"])
+        with sub.transaction(self.sid) as s:
+            for key in ("stats","overlap_minutes"):
+                s.pop(key)
+        self.now += 120
+        second = self.check([status_url(NOW+10),status_url(NOW+121)])
+        self.assertEqual(second["urls"],[status_url(NOW+121)])
+        self.assertEqual(second["stats"]["tracking_from"],NOW+120)
+        self.assertEqual(second["stats"]["settled_checks"],1)
+        self.assertEqual(second["checks"],2)
+        self.assertEqual(sub.run("status")["total_matches"],2)
+        self.now = self.plan["until"]+300
+        expired = self.tick()
+        self.assertEqual(expired["reason"],"expired")
+        self.assertEqual(expired["stats"]["unsettled_until"],self.plan["until"])
+        self.assertEqual(expired["stats"]["cursor"],NOW+240)
+        self.assertEqual(len(self.posts),2)
 
     def test_duplicate_urls_across_calls_and_processes(self):
         self.start()
