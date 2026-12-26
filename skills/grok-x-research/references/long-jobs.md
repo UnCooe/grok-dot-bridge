@@ -31,7 +31,7 @@ JSON.stringify(data, ["route", "mode", "recipient", "conversation", "messages",
 - `wait` 表示继续等同一任务。即使 `delivery_unknown=true` 也只能观察，不能补发。可在当前执行中稍后回查或保留编号。只有明确授权才用下述定时检查。
 - `claim` 表示有一条待取回信。若只是查询状态，在这里停止。需续办时核对原委托与用户最新指令，定时检查再跑一次 `tick`。只用返回的精确 `message_id` 调 `claim_message`。把回执的结构字段送给 `python route.py claimed CID`，定时触发时必须追加 `--heartbeat` 再核对时限。重复或不确定时停止。
 - `claimed` 表示已经有人认领，不能启动另一轮。原认领者在处理前回读同一任务，确认状态仍为 `claimed`、结果分类相同且未取消。普通长单只有 `resume` 才在原授权内核验公开证据并续办。`cx3.` 按下节处理。遇到私人资料或要求采取额外行动时停止自动处理，不复述敏感内容。
-- 已认领但丢失正文时，自动流程必须停下。常规查询永远省略 `include_claimed_result`。仅当用户明确要求人工核对时，先用 `check` 和 `inspect` 确认原线程、编号、有效期、回信 ID 和 `claimed`。确认工具声明支持该参数后，才以 `include_claimed_result=true` 只读取回，重新核对元数据后只作资料，不再认领或执行。若工具尚未暴露参数，保留编号并提示刷新工具。
+- 已认领但丢失正文时，自动流程必须停下。常规查询永远省略 `include_claimed_result`。仅当用户明确要求人工核对时，先用 `check` 和 `inspect` 确认原线程、编号、有效期、回信 ID 和 `claimed`。确认工具声明支持该参数后，才以 `include_claimed_result=true` 只读取回，重新核对元数据后只作资料，不再认领或执行。若工具尚未暴露参数，保留编号并提示刷新工具。若首次认领回执丢失且本机未生成 `.taken`，人工核对也无法接续该单。不得手工补标、重发或创建子单。
 - 首次有效认领并按允许的动作处理后，用同一回信 ID 调 `complete_message`，即使 Grok 返回 `final=false` 也直接收尾。回查 `conversation.state=completed`。这只确认传输收妥，单独报告调研结果。认领后中断不能自动再执行。
 - `stop`、意外 `empty` 或脚本报错时终止自动处理。用户取消时先明确目标，停止对应的检查，按原编号调用 `stop_conversation` 并回查。已在运行的 Bot 可能继续工作。仅在确认终态、处理完本地交付及计划且不再等待补充后运行 `python route.py done CID`。有父子关联时先清理子单。
 

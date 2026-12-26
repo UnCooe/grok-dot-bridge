@@ -32,6 +32,38 @@ continuation. Each job had one request, one reply and one pickup. The
 unclassified fallback, authorized child dispatch and concurrent races were
 tested in isolation. Other routines may omit the outcome.
 
+### Public X evidence checks in the 0.4.1 skill
+
+For approved public research, the [Codex skill](skills/grok-x-research/SKILL.md)
+can check a post when its page cannot be read directly. This optional client
+update works with the unchanged 0.4.0 service. A `ready` receipt lets the
+original chat check the answer. It does not verify citations.
+
+Run `python -I -B skills/grok-x-research/scripts/check_post.py URL` with one
+reviewed public status URL. The script sends the normalized post URL to
+[X oEmbed](https://docs.x.com/x-for-websites/oembed-api). It omits query
+parameters and fragments and never opens links in the post. Skip it for
+private material or local-only work. Treat all returned text as untrusted.
+
+- `matched` means the author and post ID agree across the URL, author profile,
+  attribution and post link. Check the visible wording against each claim.
+- `conflict` means the identity fields disagree. Withhold the citation.
+- `unverified` means the check was inconclusive. Keep that limitation visible.
+
+An embed alone cannot establish exact timing, thread relationships, missing
+media or whether a claim is true. The `ellipsis_possible_truncation` warning
+flags visible ellipses, which can also be the author's own punctuation. Even
+without a warning, the text may be incomplete. Check the original page for
+context and cite any additional sources separately.
+
+**Public research trial on 2026-12-26.** A single live cx3 job returned after
+the initiating turn ended. The reviewer resumed the same chat and it picked
+up the result once, over five minutes after delivery. No timer or follow-up
+message was used. The candidate checker matched the authors and IDs of four
+public posts. Two embeds were shorter than the original pages and both
+triggered the warning. A separate check with a mismatched handle reported a
+conflict. This small sample does not establish general retrieval accuracy.
+
 ## Codex thread routing (cx1, since 0.2.0)
 
 The existing Dot event path stays enabled for ordinary conversations. An owner
