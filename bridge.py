@@ -14,12 +14,13 @@ import sqlite3
 import ssl
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 
 def load_env(path=".env"):
@@ -31,7 +32,7 @@ def load_env(path=".env"):
 
 
 def utc(epoch=None):
-    return datetime.fromtimestamp(epoch or time.time(), timezone.utc).isoformat()
+    return datetime.fromtimestamp(time.time() if epoch is None else epoch, timezone.utc).isoformat()
 
 
 def encoded(value):
@@ -47,20 +48,22 @@ def b64(value):
 
 
 class Rejected(Exception):
-    pass
+    def __init__(self, message, *, audit=None):
+        super().__init__(message)
+        self.audit = audit
 
 
 # One owner, multiple logical return addresses. Never send a raw desktop thread
 # identifier to the Bot. Old IDs (including "cx-...") retain Dot semantics.
-CX_ROUTE = re.compile(r"cx1\.([0-9a-f]{24})\.[0-9a-f]{24}")
-CX_RECEIPT = re.compile(r"reply-(cx1\.[0-9a-f]{24}\.[0-9a-f]{24})\.[1-4]")
+CX_ROUTE = re.compile(r"cx[12]\.([0-9a-f]{24})\.[0-9a-f]{24}")
+CX_RECEIPT = re.compile(r"reply-(cx[12]\.[0-9a-f]{24}\.[0-9a-f]{24})\.([1-4])")
 
 
 def codex_address(cid):
     match = CX_ROUTE.fullmatch(cid)
     if match:
         return "codex:" + match[1]
-    if cid.startswith("cx1."):
+    if cid.startswith(("cx1.", "cx2.")):
         raise Rejected("Malformed Codex return address")
     return None
 
@@ -68,7 +71,24 @@ def codex_address(cid):
 def owner_recipient(mid):
     # Only explicit receipt IDs select a Codex mailbox. Event wakeups stay Dot-only.
     match = CX_RECEIPT.fullmatch(mid)
-    return codex_address(match[1]) if match else "dot"
+    if match and (match[1].startswith("cx1.") or match[2] == "1"):
+        return codex_address(match[1])
+    if mid.startswith(("cx2.", "reply-cx2.")):
+        raise Rejected("Invalid Codex job receipt")
+    return "dot"
+
+
+def is_job_result(msg):
+    cid = msg["conversation_id"]
+    return (cid.startswith("cx2.") and msg["id"] == "reply-" + cid + ".1" and msg["reply_to"] == cid + ".1"
+            and msg["sender"] == "grok" and msg["recipient"] == codex_address(cid))
+
+
+def job_seconds(name, default):
+    value = int(os.getenv(name, str(default)))
+    if value <= 0:
+        raise ValueError(name + " must be positive")
+    return value
 
 
 def public_post(url, payload, headers):
@@ -113,6 +133,8 @@ class Bridge:
     def __init__(self, db_path, base_url, admin_key, grok_key, post=public_post):
         self.base = base_url.rstrip("/")
         self.admin_key, self.grok_key, self.post = admin_key, grok_key, post
+        self.job_timeout = job_seconds("CODEX_JOB_TIMEOUT_SECONDS", 21600)
+        self.pickup_timeout = job_seconds("CODEX_JOB_PICKUP_SECONDS", 86400)
         self.lock = threading.RLock()
         self.public_limits = {}
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -121,6 +143,9 @@ class Bridge:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
           CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,state TEXT,expires REAL);
+          CREATE TABLE IF NOT EXISTS codex_jobs(
+            conversation_id TEXT PRIMARY KEY REFERENCES conversations(id),
+            execution_expires REAL NOT NULL,pickup_seconds INTEGER NOT NULL,pickup_expires REAL);
           CREATE TABLE IF NOT EXISTS messages(
             id TEXT PRIMARY KEY,conversation_id TEXT,sender TEXT,recipient TEXT,text TEXT,
             reply_to TEXT UNIQUE,sent_at TEXT,received_at TEXT,processed_at TEXT,status TEXT,
@@ -133,9 +158,38 @@ class Bridge:
           CREATE TABLE IF NOT EXISTS codes(hash TEXT PRIMARY KEY,client TEXT,redirect TEXT,challenge TEXT,expires REAL);
           CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY,client TEXT,kind TEXT,expires REAL);
         """)
-        # Never automatically re-trigger a Bot after a process dies during its POST.
-        self.db.execute("UPDATE messages SET status='delivery_unknown',error='service restarted during POST' WHERE status='dispatching' AND recipient='grok'")
-        self.db.execute("UPDATE messages SET status='queued' WHERE status='dispatching' AND recipient='dot'")
+        # Older versions allowed these IDs as ordinary Dot traffic. Never relabel
+        # an existing record or deliver its reply to the wrong inbox on upgrade.
+        collision = self.db.execute("""
+            SELECT id FROM conversations WHERE id GLOB 'cx2.*' AND id NOT IN (SELECT conversation_id FROM codex_jobs)
+            UNION ALL SELECT id FROM messages WHERE (id GLOB 'cx2.*' OR id GLOB 'reply-cx2.*')
+                AND conversation_id NOT IN (SELECT conversation_id FROM codex_jobs) LIMIT 1""").fetchone()
+        if collision:
+            self.db.close()
+            raise ValueError("Legacy records use the reserved cx2 namespace. Check the upgrade instructions.")
+        with self.operation():
+            # Never automatically re-trigger a Bot after a process dies during its POST.
+            self.db.execute("UPDATE messages SET status='delivery_unknown',error='service restarted during POST' WHERE status='dispatching' AND recipient='grok'")
+            self.db.execute("UPDATE messages SET status='queued' WHERE status='dispatching' AND recipient='dot'")
+
+    @contextmanager
+    def operation(self):
+        # Serialize the read, transition and audit together, including across a crash.
+        # The SQLite connection is in autocommit mode outside an explicit transaction.
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            self.expire(now)
+            # A late request must be rejected *and* leave the expiration durable.
+            self.db.execute("SAVEPOINT request")
+            try:
+                yield now
+            except Rejected as exc:
+                self.db.execute("ROLLBACK TO request")
+                if exc.audit:
+                    self.audit(*exc.audit)
+                self.db.commit()
+                raise
 
     def audit(self, mid, stage, detail=""):
         self.db.execute("INSERT INTO audit(at,message_id,stage,detail) VALUES(?,?,?,?)", (utc(), mid, stage, detail))
@@ -145,13 +199,18 @@ class Bridge:
         return {k: bool(row[k]) if k == "final" else row[k] for k in ("id", "conversation_id", "sender", "recipient", "text", "reply_to",
                                     "sent_at", "received_at", "processed_at", "status", "final", "attempts", "error")} if row else None
 
-    def expire(self):
-        self.db.execute("UPDATE conversations SET state='expired' WHERE state='active' AND expires<?", (time.time(),))
-        self.db.execute("UPDATE messages SET status='expired' WHERE status IN ('queued','awaiting_pickup') AND conversation_id IN (SELECT id FROM conversations WHERE state='expired')")
+    def expire(self, now=None):
+        now = time.time() if now is None else now
+        # Only touch newly expiring conversations, preserving historical 0.2 records.
+        self.db.execute("""UPDATE messages SET status='expired'
+                           WHERE status IN ('queued','awaiting_pickup','dispatching','routine_accepted',
+                                            'event_accepted','agent_processing','delivery_unknown')
+                           AND conversation_id IN (SELECT id FROM conversations WHERE state='active' AND expires<=?)""",
+                        (now,))
+        self.db.execute("UPDATE conversations SET state='expired' WHERE state='active' AND expires<=?", (now,))
 
     def send(self, sender, args):
-        with self.lock:
-            self.expire()
+        with self.operation() as now:
             mid, cid, text = (args.get(k) for k in ("message_id", "conversation_id", "text"))
             if not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", v) for v in (mid, cid)):
                 raise Rejected("Use stable, non-secret message_id and conversation_id, 1..100 safe characters")
@@ -161,18 +220,25 @@ class Bridge:
             if not isinstance(final, bool):
                 raise Rejected("final must be boolean")
             parent_id = args.get("reply_to")
+            if parent_id is not None and not isinstance(parent_id, str):
+                raise Rejected("reply_to must be a message ID")
             address = codex_address(cid)
+            job = cid.startswith("cx2.")
+            if sender not in ("dot", "grok"):
+                raise Rejected("Unknown sender")
             if address:
                 if sender == "grok":
                     if not parent_id or mid != "reply-" + parent_id or not CX_RECEIPT.fullmatch(mid):
                         raise Rejected("Grok must reply to a specific Codex request")
-                elif sender == "dot":
+                    if job and parent_id != cid + ".1":
+                        raise Rejected("Grok must reply to this job's first request")
+                else:
                     # The owner authenticates once via MCP. Opt in with an exact pair
                     # of IDs. An accidentally mixed pair cannot select another job.
                     sender = address
-                else:
-                    raise Rejected("Unknown sender")
-            elif mid.startswith(("cx1.", "reply-cx1.")):
+                    if job and (mid != cid + ".1" or parent_id is not None or final):
+                        raise Rejected("A Codex job allows one non-final request only")
+            elif mid.startswith(("cx1.", "reply-cx1.", "cx2.", "reply-cx2.")):
                 raise Rejected("Codex message requires its matching conversation")
             existing = self.message(mid)
             if existing:
@@ -189,15 +255,15 @@ class Bridge:
                 last = self.db.execute("SELECT id FROM messages WHERE conversation_id=? ORDER BY rowid DESC LIMIT 1", (cid,)).fetchone()
                 if not parent or parent["conversation_id"] != cid or parent["recipient"] != sender or last["id"] != parent_id:
                     raise Rejected("Reply must reference latest message addressed to this sender")
-                if parent["received_at"] is None:
+                if parent["received_at"] is None or parent["status"] != "agent_processing":
                     raise Rejected("claim_message before replying")
                 if parent["final"]:
                     raise Rejected("Final message must be completed, not replied to")
                 count = self.db.execute("SELECT count(*) FROM messages WHERE conversation_id=?", (cid,)).fetchone()[0]
                 if count >= 8:
-                    self.audit(parent_id, "round_limit_rejected", mid)
-                    raise Rejected("Maximum 4 rounds / 8 alternating messages reached")
-            elif parent_id:
+                    raise Rejected("Maximum 4 rounds / 8 alternating messages reached",
+                                   audit=(parent_id, "round_limit_rejected", mid))
+            elif parent_id or (address and sender == "grok"):
                 raise Rejected("Unknown conversation")
             if address:
                 if sender == address and mid != f"{cid}.{1 + count // 2}":
@@ -213,74 +279,146 @@ class Bridge:
                     raise Rejected("Dot must subscribe before starting a conversation")
             if not pickup and (not os.environ.get("GROK_WEBHOOK_URL") or not os.environ.get("GROK_WEBHOOK_KEY")):
                 raise Rejected("Grok webhook is not configured")
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                if not conv:
-                    self.db.execute("INSERT INTO conversations VALUES(?,?,?)", (cid, "active", time.time() + int(os.getenv("CONVERSATION_TIMEOUT_SECONDS", "900"))))
-                self.db.execute("INSERT INTO messages(id,conversation_id,sender,recipient,text,reply_to,sent_at,status,final,delivery_url,subscription_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                                (mid, cid, sender, recipient, text, parent_id, utc(),
-                                 "awaiting_pickup" if pickup else "queued", int(final),
-                                 sub["url"] if sub else None, sub["id"] if sub else None))
-                if parent:
-                    self.db.execute("UPDATE messages SET processed_at=?,status='replied' WHERE id=?", (utc(), parent_id))
-                    self.audit(parent_id, "agent_replied", mid)
-                self.audit(mid, "service_received")
-                if pickup:
-                    self.audit(mid, "codex_reply_ready")
-                self.db.execute("COMMIT")
-            except BaseException:
-                self.db.execute("ROLLBACK")
-                raise
+            if not conv:
+                expires = now + (self.job_timeout if job else int(os.getenv("CONVERSATION_TIMEOUT_SECONDS", "900")))
+                self.db.execute("INSERT INTO conversations VALUES(?,?,?)", (cid, "active", expires))
+                if job:
+                    self.db.execute("INSERT INTO codex_jobs VALUES(?,?,?,NULL)", (cid, expires, self.pickup_timeout))
+            elif job:
+                # Only the first valid reply switches the active deadline. Freeze both
+                # durations at submission so restarts and duplicate replies cannot extend it.
+                if not pickup:
+                    raise Rejected("A Codex job cannot continue")
+                result = self.db.execute("""SELECT pickup_seconds FROM codex_jobs
+                                            WHERE conversation_id=? AND pickup_expires IS NULL AND execution_expires>?""",
+                                         (cid, now)).fetchone()
+                if not result:
+                    raise Rejected("Job cannot accept this result")
+                expires = now + result[0]
+                self.db.execute("UPDATE codex_jobs SET pickup_expires=? WHERE conversation_id=?", (expires, cid))
+                self.db.execute("UPDATE conversations SET expires=? WHERE id=?", (expires, cid))
+            self.db.execute("INSERT INTO messages(id,conversation_id,sender,recipient,text,reply_to,sent_at,status,final,delivery_url,subscription_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                            (mid, cid, sender, recipient, text, parent_id, utc(now),
+                             "awaiting_pickup" if pickup else "queued", int(final),
+                             sub["url"] if sub else None, sub["id"] if sub else None))
+            if parent:
+                self.db.execute("UPDATE messages SET processed_at=?,status='replied' WHERE id=?", (utc(now), parent_id))
+                self.audit(parent_id, "agent_replied", mid)
+            self.audit(mid, "service_received")
+            if pickup:
+                self.audit(mid, "codex_reply_ready")
             return self.message(mid)
 
     def receive(self, sender):
-        with self.lock:
-            self.expire()
-            row = self.db.execute("SELECT m.id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.recipient=? AND m.received_at IS NULL AND m.status IN ('dispatching','event_accepted') AND c.state='active' ORDER BY m.rowid LIMIT 1", (sender,)).fetchone()
-            return self.claim(sender, row[0]) if row else {"claimed": False, "reason": "no_pending_message"}
+        if sender != "dot":
+            raise Rejected("Only Dot can receive without a message ID")
+        return self.claim(sender, "")
 
     def claim(self, sender, mid):
-        with self.lock:
-            self.expire()
+        with self.operation() as now:
+            if sender == "dot" and mid == "":
+                row = self.db.execute("""SELECT m.id FROM messages m JOIN conversations c ON c.id=m.conversation_id
+                                         WHERE m.recipient='dot' AND m.received_at IS NULL AND c.state='active'
+                                         AND m.status IN ('dispatching','event_accepted') ORDER BY m.rowid LIMIT 1""").fetchone()
+                if not row:
+                    return {"claimed": False, "reason": "no_pending_message"}
+                mid = row[0]
             msg = self.message(mid)
             if not msg or msg["recipient"] != sender:
                 raise Rejected("Message not addressed to this agent")
-            conv = self.db.execute("SELECT state FROM conversations WHERE id=?", (msg["conversation_id"],)).fetchone()
+            cid = msg["conversation_id"]
+            job = cid.startswith("cx2.")
+            conv = self.db.execute("SELECT state FROM conversations WHERE id=?", (cid,)).fetchone()
             if conv["state"] not in ("active", "completed"):
                 raise Rejected("Conversation " + conv["state"])
             if msg["received_at"]:
                 self.audit(mid, "duplicate_claim_suppressed")
+                if job:
+                    msg.pop("text")
                 return {**msg, "claimed": False, "reason": "already_claimed"}
-            self.db.execute("UPDATE messages SET received_at=?,status='agent_processing' WHERE id=?", (utc(), mid))
+            if conv["state"] != "active" or msg["status"] in ("failed", "stopped", "expired"):
+                raise Rejected("Message is no longer available")
+            if job:
+                if sender == "grok":
+                    if mid != cid + ".1" or msg["status"] not in ("dispatching", "routine_accepted", "delivery_unknown"):
+                        raise Rejected("Job has not been dispatched")
+                elif not is_job_result(msg) or msg["status"] != "awaiting_pickup":
+                    raise Rejected("Invalid Codex job receipt")
+            self.db.execute("UPDATE messages SET received_at=?,status='agent_processing' WHERE id=?", (utc(now), mid))
             self.audit(mid, "agent_claimed")
             return {**self.message(mid), "claimed": True}
 
     def finish(self, sender, mid):
-        with self.lock:
+        with self.operation() as now:
             msg = self.message(mid)
-            if not msg or msg["recipient"] != sender or not msg["final"] or not msg["received_at"]:
-                raise Rejected("Only recipient of a claimed final message can complete it")
-            self.db.execute("UPDATE messages SET status='completed',processed_at=? WHERE id=?", (utc(), mid))
-            self.db.execute("UPDATE conversations SET state='completed' WHERE id=? AND state='active'", (msg["conversation_id"],))
+            if not msg or msg["recipient"] != sender or not msg["received_at"]:
+                raise Rejected("Only the recipient can complete a claimed message")
+            cid = msg["conversation_id"]
+            if cid.startswith("cx2."):
+                # The existing routine may include a follow-up and final=false.
+                # Only the owner of this exact receipt may close the job.
+                if not is_job_result(msg):
+                    raise Rejected("Only a claimed job result can complete the job")
+                msg.pop("text")
+            elif not msg["final"]:
+                raise Rejected("Only a final message can be completed")
+            state = self.db.execute("SELECT state FROM conversations WHERE id=?", (cid,)).fetchone()[0]
+            if state == "completed" and msg["status"] == "completed":
+                return {**msg, "duplicate": True}
+            if state != "active" or msg["status"] != "agent_processing":
+                raise Rejected("Message is no longer active")
+            msg.update(status="completed", processed_at=utc(now))
+            self.db.execute("UPDATE messages SET status='completed',processed_at=? WHERE id=?", (msg["processed_at"], mid))
+            self.db.execute("UPDATE conversations SET state='completed' WHERE id=?", (cid,))
             self.audit(mid, "agent_completed")
-            return self.message(mid)
+            return msg
 
     def stop(self, cid):
-        with self.lock:
-            self.db.execute("UPDATE conversations SET state='stopped' WHERE id=? AND state='active'", (cid,))
-            self.db.execute("UPDATE messages SET status='stopped' WHERE conversation_id=? AND status IN ('queued','awaiting_pickup')", (cid,))
+        with self.operation():
+            changed = self.db.execute("UPDATE conversations SET state='stopped' WHERE id=? AND state='active'", (cid,))
+            if not changed.rowcount:
+                row = self.db.execute("SELECT state FROM conversations WHERE id=?", (cid,)).fetchone()
+                return {"conversation_id": cid, "stopped": bool(row and row[0] == "stopped")}
+            self.db.execute("""UPDATE messages SET status='stopped' WHERE conversation_id=? AND
+                               status IN ('queued','awaiting_pickup','dispatching','routine_accepted',
+                                          'event_accepted','agent_processing','delivery_unknown')""", (cid,))
             self.audit(None, "conversation_stopped", cid)
             return {"conversation_id": cid, "stopped": True}
 
-    def history(self, cid):
-        with self.lock:
-            self.expire()
+    def history(self, cid, *, include_claimed_result=False):
+        with self.operation() as now:
+            address = codex_address(cid)
+            if not isinstance(include_claimed_result, bool):
+                raise Rejected("include_claimed_result must be boolean")
+            if include_claimed_result and not cid.startswith("cx2."):
+                raise Rejected("Only a claimed Codex job result can be recovered")
             conv = self.db.execute("SELECT * FROM conversations WHERE id=?", (cid,)).fetchone()
             ids = self.db.execute("SELECT id FROM messages WHERE conversation_id=? ORDER BY rowid", (cid,)).fetchall()
             audit = self.db.execute("SELECT * FROM audit WHERE message_id IN (SELECT id FROM messages WHERE conversation_id=?) OR (stage='conversation_stopped' AND detail=?) ORDER BY seq", (cid, cid)).fetchall()
             result = {"conversation": dict(conv) if conv else None, "messages": [self.message(r[0]) for r in ids], "audit": [dict(r) for r in audit]}
-            address = codex_address(cid)
-            if address:
+            if cid.startswith("cx2."):
+                result["route"] = {"mode": "codex-job-v1", "recipient": address}
+                job = self.db.execute("""SELECT execution_expires,pickup_expires FROM codex_jobs
+                                         WHERE conversation_id=?""", (cid,)).fetchone()
+                if bool(conv) != bool(job):
+                    raise Rejected("Inconsistent Codex job record")
+                if job:
+                    result["job"] = dict(job)
+                # An automatic status check must never relay untrusted Bot text.
+                # Explicit owner reconciliation neither claims again nor extends time.
+                messages = result["messages"]
+                if include_claimed_result and (
+                        not conv or conv["state"] != "active" or job["pickup_expires"] is None
+                        or job["pickup_expires"] <= now or len(messages) != 2
+                        or messages[0]["id"] != cid + ".1" or messages[0]["status"] != "replied"
+                        or messages[0]["sender"] != address or messages[0]["recipient"] != "grok"
+                        or not is_job_result(messages[1]) or not messages[1]["received_at"]
+                        or messages[1]["status"] != "agent_processing"):
+                    raise Rejected("No active claimed result available for recovery")
+                for index, msg in enumerate(messages):
+                    if not include_claimed_result or index != 1:
+                        msg.pop("text")
+            elif address:
                 # Supports a read-only preflight before the client sends anything.
                 result["route"] = {"mode": "codex-pickup-v1", "recipient": address}
             return result
@@ -338,10 +476,16 @@ class Bridge:
             self.audit(None, "dot_subscription_verified", sid)
         return {"id": sid, "refreshBefore": utc(expires), "cursor": None, "truncated": False}
 
+    def fail_delivery(self, row, error):
+        self.db.execute("UPDATE messages SET status='failed',error=? WHERE id=?", (error, row["id"]))
+        if row["conversation_id"].startswith("cx2."):
+            self.db.execute("UPDATE conversations SET state='failed' WHERE id=? AND state='active'",
+                            (row["conversation_id"],))
+        self.audit(row["id"], "failed", error)
+
     def dispatch_one(self):
-        with self.lock:
-            self.expire()
-            row = self.db.execute("SELECT * FROM messages WHERE status='queued' AND next_attempt<=? ORDER BY rowid LIMIT 1", (time.time(),)).fetchone()
+        with self.operation() as now:
+            row = self.db.execute("SELECT * FROM messages WHERE status='queued' AND next_attempt<=? ORDER BY rowid LIMIT 1", (now,)).fetchone()
             if not row:
                 return False
             mid = row["id"]
@@ -351,12 +495,17 @@ class Bridge:
                 return True
             if row["sender"].startswith("codex:"):
                 if row["recipient"] != "grok" or row["sender"] != codex_address(row["conversation_id"]):
-                    self.db.execute("UPDATE messages SET status='failed',error='Invalid Codex route' WHERE id=?", (mid,))
+                    self.fail_delivery(row, "Invalid Codex route")
                     return True
             else:
                 sub = self.db.execute("SELECT * FROM subscriptions WHERE id=? AND active=1 AND expires>?", (row["subscription_id"], time.time())).fetchone()
                 if not sub or row["recipient"] not in ("dot", "grok"):
-                    self.db.execute("UPDATE messages SET status='failed',error='Dot subscription unavailable' WHERE id=?", (mid,))
+                    self.fail_delivery(row, "Dot subscription unavailable")
+                    return True
+            if row["recipient"] == "grok":
+                url, key = os.getenv("GROK_WEBHOOK_URL"), os.getenv("GROK_WEBHOOK_KEY")
+                if not url or not key:
+                    self.fail_delivery(row, "Grok webhook is not configured")
                     return True
             self.db.execute("UPDATE messages SET status='dispatching',attempts=attempts+1 WHERE id=?", (mid,))
             self.audit(mid, "dispatch_started")
@@ -371,28 +520,31 @@ class Bridge:
         status, error = None, None
         try:
             if row["recipient"] == "grok":
-                status, _ = self.post(os.environ["GROK_WEBHOOK_URL"], payload,
-                                      {"Authorization": "Bearer " + os.environ["GROK_WEBHOOK_KEY"]})
+                status, _ = self.post(url, payload, {"Authorization": "Bearer " + key})
             else:
                 status, _ = self.event_post(sub, {"eventId": mid, "name": "message.created",
                                                   "timestamp": row["sent_at"], "data": payload, "cursor": None}, mid)
-        except (OSError, http.client.HTTPException, Rejected) as exc:
+        except (OSError, http.client.HTTPException, Rejected, ValueError) as exc:
             error = type(exc).__name__
-        with self.lock:
+        with self.operation():
             current = self.message(mid)
             if current["status"] != "dispatching":
-                self.audit(mid, "delivery_response_after_agent_callback", str(status))
+                stage = "delivery_response_after_agent_callback" if current["received_at"] else "delivery_response_ignored"
+                self.audit(mid, stage, str(status))
                 return True
             if status and 200 <= status < 300:
                 state = "routine_accepted" if row["recipient"] == "grok" else "event_accepted"
                 self.audit(mid, state, str(status))
             elif row["recipient"] == "dot" and (status is None or status == 429 or status >= 500) and current["attempts"] < 3:
                 state = "queued"
+            elif row["recipient"] == "grok" and status is None:
+                state = "delivery_unknown"
+                self.audit(mid, state, error or "No HTTP status")
             else:
-                state = "delivery_unknown" if row["recipient"] == "grok" and status is None else "failed"
-                self.audit(mid, state, error or str(status))
+                self.fail_delivery(row, error or str(status))
+                return True
             self.db.execute("UPDATE messages SET status=?,error=?,next_attempt=? WHERE id=?",
-                            (state, error or (str(status) if state in ("failed", "queued") else None), time.time()+2**current["attempts"], mid))
+                            (state, error or (str(status) if state == "queued" else None), time.time()+2**current["attempts"], mid))
         return True
 
     def bearer(self, token):
@@ -419,11 +571,11 @@ def schema(properties, required):
 
 STRING = {"type": "string"}
 TOOLS = [
-    ("send_message", "Send to the other existing agent. Use stable IDs; reply_to must be the latest claimed message. At most 4 rounds (8 messages). final=true requests the recipient to finish without replying.", schema({"conversation_id": STRING, "message_id": STRING, "text": STRING, "reply_to": STRING, "final": {"type": "boolean"}}, ["conversation_id", "message_id", "text"])),
-    ("claim_message", "Claim an incoming message before understanding/replying. On event wakeup with missing payload, message_id='' atomically receives the oldest delivered Dot message. If claimed=false, stop. Never poll on a schedule.", schema({"message_id": STRING}, ["message_id"])),
-    ("complete_message", "After reading and understanding a final message, complete it without sending another message.", schema({"message_id": STRING}, ["message_id"])),
+    ("send_message", "Send to the other existing agent. Use stable IDs. Reply only to the latest claimed message. At most 4 rounds (8 messages). final=true requests completion without reply. A preflighted cx2 job takes one non-final request only.", schema({"conversation_id": STRING, "message_id": STRING, "text": STRING, "reply_to": STRING, "final": {"type": "boolean"}}, ["conversation_id", "message_id", "text"])),
+    ("claim_message", "Claim an incoming message once. On event wakeup with missing payload, message_id='' atomically receives the oldest delivered Dot message. Use exact IDs for Codex. If claimed=false, stop. Never poll with this tool.", schema({"message_id": STRING}, ["message_id"])),
+    ("complete_message", "Complete a claimed final message or a claimed cx2 job result (even if final=false) without sending another message.", schema({"message_id": STRING}, ["message_id"])),
     ("stop_conversation", "Stop queued delivery and future replies. An already running Agent cannot be forcibly cancelled.", schema({"conversation_id": STRING}, ["conversation_id"])),
-    ("get_conversation", "Read messages and stage timestamps. Transport acceptance is not proof an Agent read or understood a message.", schema({"conversation_id": STRING}, ["conversation_id"])),
+    ("get_conversation", "Read messages and stage timestamps. Transport acceptance alone does not prove agent processing. For cx2, check metadata only and claim the exact result once. Use include_claimed_result=true only for manual recovery of a lost claim response on an active, claimed job. Never use it to restart work.", schema({"conversation_id": STRING, "include_claimed_result": {"type": "boolean"}}, ["conversation_id"])),
 ]
 EVENT = {"name": "message.created", "description": "A message from the existing Grok Bot for Dot.", "delivery": ["webhook"],
          "inputSchema": schema({"recipient": {"type": "string", "enum": ["dot"]}}, ["recipient"]),
@@ -567,6 +719,8 @@ class Handler(BaseHTTPRequestHandler):
                     msg = b.db.execute("SELECT * FROM messages WHERE callback_token_hash=?", (token_hash,)).fetchone()
                     if not msg:
                         return self.respond({"error": "Unauthorized"}, 401)
+                    if "include_claimed_result" in args:
+                        raise Rejected("Recovery is only available through owner MCP")
                     action = args.get("action")
                     if action == "claim":
                         result = b.claim("grok", msg["id"])
@@ -574,11 +728,16 @@ class Handler(BaseHTTPRequestHandler):
                         result = b.finish("grok", msg["id"])
                     elif action == "reply":
                         result = b.send("grok", {"conversation_id": msg["conversation_id"], "message_id": "reply-"+msg["id"], "reply_to": msg["id"], "text": args.get("text"), "final": args.get("final", False)})
+                        if msg["conversation_id"].startswith("cx2."):
+                            result.pop("text")
                     else:
                         raise Rejected("action must be claim/reply/complete")
                 return self.respond(result)
             if not who:
                 return self.respond({"error": "Unauthorized"}, 401, {"WWW-Authenticate": 'Bearer resource_metadata="'+b.base+'/.well-known/oauth-protected-resource", scope="bridge"'})
+            # Job results may enter only through the scoped callback above.
+            if who == "grok" and path in ("/messages", "/stop") and str(args.get("conversation_id")).startswith("cx2."):
+                return self.respond({"error": "Forbidden"}, 403)
             if path == "/messages" and who in ("dot", "grok"):
                 return self.respond(b.send(who, args))
             if path == "/stop" and who in ("admin", "dot", "grok"):
@@ -624,7 +783,8 @@ class Handler(BaseHTTPRequestHandler):
                     elif name == "stop_conversation":
                         value = b.stop(arguments["conversation_id"])
                     else:
-                        value = b.history(arguments["conversation_id"])
+                        value = b.history(arguments["conversation_id"],
+                                          include_claimed_result=arguments.get("include_claimed_result", False))
                     result = {"content": [{"type": "text", "text": encoded(value).decode()}], "isError": False}
                 else:
                     return self.respond({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Method not found"}})

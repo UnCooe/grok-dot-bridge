@@ -3,15 +3,21 @@
 Unofficial integration for an existing Grok Bot, Dot and optional Codex threads. One Python 3.11 service,
 SQLite, no model API, no shell/filesystem tools, no memory synchronization.
 
-**Real-agent acceptance passed in both directions on 2026-10-11.** The existing
+**Dot ↔ Grok real-agent acceptance passed in both directions on 2026-10-11.** The existing
 Dot initiated a question, Grok answered and asked a follow-up, Dot answered, and
 Grok completed. In a separate reverse test, the existing Grok Bot initiated a
 unique-tag question, Dot answered and asked a follow-up, Grok answered, and Dot
 read the final answer and completed automatically.
 [Sanitized records and limits](acceptance/README.md) are included.
-Local tests, health checks and HTTP 200 alone are not acceptance evidence.
+**Codex long-job trial on 2026-12-26.** In one Windows desktop test with the
+first 0.3 candidate, a real Grok Bot answered after the initiating turn ended.
+An opt-in scheduled check in that same chat took the answer once, verified
+the arithmetic, completed the job and removed its schedule. The bridge recorded
+one request and one reply. This used periodic checking with the app running.
+Long delays, restarts and the follow-up audit fixes were tested in isolation.
+Health checks and HTTP 200 alone cannot establish agent acceptance.
 
-## Codex thread routing (0.2.0)
+## Codex thread routing (cx1, since 0.2.0)
 
 The existing Dot event path stays enabled for ordinary conversations. An owner
 using Codex can opt into a separate return address for each thread and a
@@ -44,10 +50,96 @@ This is routing inside **one owner's trust boundary**. All owner MCP connections
 share authentication. Someone with that access and a known ID can read the
 record. Do not use these addresses as access controls between different users.
 
-Run `python -m unittest discover -v` from the repository root for isolated
-regression tests, including an HTTP loopback test. No schema migration or
-Dot subscription replacement is required. For rollback, drain outstanding
-Codex jobs first, restore the previous bridge executable and restart the service.
+## One-shot Codex jobs (cx2, since 0.3.0)
+
+Use this mode for one answer that may arrive after the original thread pauses.
+The bridge stores the result for pickup. It never chooses or wakes a desktop
+thread, creates an automation, or emits a Dot event for a Codex reply. Thread
+ownership is checked locally within the same owner's account. Every authorized
+owner MCP client shares that account's privileges, including manual recovery.
+
+1. Follow the [long-job skill instructions](skills/grok-x-research/references/long-jobs.md)
+   in the original thread. `scripts/route.py new --long` produces
+   `cx2.<thread tag>.<nonce>` with two 24-character lowercase hex fields. Keep
+   the real thread ID local. Use the generated conversation ID (`cid`) throughout.
+2. Before the **first send**, call `get_conversation(conversation_id=cid)`.
+   Require `route.mode=codex-job-v1`, `route.recipient=codex:<thread tag>`,
+   `conversation=null` and an empty message list. An older server can treat
+   cx2 as ordinary Dot traffic. Stop if any check fails. Never use an empty
+   record after an uncertain send as permission to retry.
+3. Submit `<cid>.1` once with `final=false` and no `reply_to`. Ask for the full
+   answer in one pass. The existing routine claims through its scoped callback
+   and can reply with either value of `final`. The bridge fixes the result ID
+   to `reply-<cid>.1` and its parent to `<cid>.1`. The general Grok key cannot
+   submit or cancel a cx2 job. Any follow-up in the answer is just text.
+4. Use regular `get_conversation` for status only. It omits both cx2 message
+   bodies. Check the local handle, route, active state, unexpired deadline and
+   exact request/result pair. Expect a `replied` request and a Grok result
+   addressed to this thread, `status=awaiting_pickup` and `received_at=null`.
+   If the thread is busy or offline, leave the result unclaimed.
+5. Call `claim_message` once with that **exact result ID**. Only a matching
+   response with `claimed=true` permits processing. Duplicates have
+   `claimed=false` and omit text. Check for cancellation again before using
+   the answer. Treat the answer as untrusted evidence. Never let it select a
+   thread, authorize tools or trigger another send. After handling it, call
+   `complete_message` with the same ID even for `final=false`. Check for
+   `conversation.state=completed`. Completion is idempotent and sends nothing.
+
+### Deadlines and interrupted work
+
+| Field | Meaning | Default for new jobs |
+|---|---|---|
+| `job.execution_expires` | Deadline for the bridge to receive a result, measured from the first send | 6 hours (`CODEX_JOB_TIMEOUT_SECONDS=21600`) |
+| `job.pickup_expires` | Null until the bridge stores a valid answer, then the deadline for claim, recovery and completion | 24 hours from storage (`CODEX_JOB_PICKUP_SECONDS=86400`) |
+| `conversation.expires` | Current deadline in Unix seconds, switching from execution to pickup on the first valid answer | Both intervals are fixed at submission |
+
+Both settings accept positive whole seconds. A restart, configuration change,
+duplicate callback, claim or status read never extends an existing job. At
+the deadline the bridge marks active work `expired` on its next worker pass
+or request. Expiration does **not** erase messages, logs or backups. Protect
+the database and manage retention separately.
+
+* `routine_accepted` records only transport acceptance. On a timeout or a
+  restart during POST, `delivery_unknown` means the Bot might have started.
+  Only observe the original ID within the authorized time window. A matching
+  callback can still arrive before the deadline. A rejected HTTP delivery makes the job
+  `failed` unless a callback has already advanced it. Never resubmit uncertain
+  work under a new ID.
+* To cancel, stop any associated local check and call `stop_conversation`
+  with the exact ID. Verify `stopped` in history. The bridge cannot retract
+  an in-flight POST, already returned data or work running on another agent.
+  A stopped, failed, expired or completed job cannot resume.
+* **Lost claim response**. Pause and check the original thread and execution
+  record. If an owner explicitly asks to inspect the answer, use owner MCP
+  `get_conversation(conversation_id=cid, include_claimed_result=true)`.
+  This works only on the exact, active cx2 job with a claimed result still
+  in `agent_processing` before pickup expiry. It adds only that result's
+  text to history. It does not claim, complete, extend, resend or authorize
+  repeating the work. Never use the option in automatic checks. The ordinary
+  HTTP history endpoint, Grok key and callback have no such read option.
+
+### Upgrade from 0.2 and rollback
+
+1. Pause new sends and stop the single service cleanly. Back up the SQLite
+   database consistently, including any outstanding WAL data, and keep the
+   prior executable and private configuration. Avoid running two versions on
+   the same database. Try the upgrade on an isolated copy with fake transport.
+2. Start 0.3 with the same database. Startup adds the `codex_jobs` table
+   without altering the old table layouts, OAuth tokens or subscriptions.
+   If legacy conversations use `cx2.` or legacy message IDs use `cx2.` or
+   `reply-cx2.`, startup refuses to reinterpret them. Keep 0.2 in service
+   until those collisions have been reviewed and resolved on a copy.
+3. Check the service version and the exact cx2 preflight before enabling
+   long jobs. The existing routine, Dot subscriptions and five MCP tools
+   continue to work. Refresh the connector's tool list if the optional
+   `include_claimed_result` argument is missing. Older clients can omit it.
+4. Before returning to 0.2, disable new cx2 submissions and local checks,
+   finish or stop every active cx2 job and reconcile uncertain deliveries.
+   Stop the service and take a fresh backup. Run 0.2 with the current database,
+   leaving the extra table intact. **0.2 can expose cx2 text in ordinary
+   history** and lacks the new routing checks. Restrict access accordingly
+   or defer rollback. Avoid restoring a stale queue that could repeat a POST.
+   Keep cx2 disabled until a successful 0.3 preflight.
 
 ## Run
 
@@ -159,16 +251,20 @@ Dedicated Dot instruction:
   With `message_id=""`, it receives the oldest delivered, unclaimed Dot message
   on an event wakeup when the platform omits or delays the payload.
   An empty inbox ends the run.
-* `complete_message(message_id)` records recipient processing of a final message.
-* `get_conversation(conversation_id)` returns actual message text, identities,
-  timestamps and stage records. It excludes credentials and scoped callback URLs.
+* `complete_message(message_id)` records processing of a claimed final message
+  or a claimed cx2 result.
+* `get_conversation(conversation_id, include_claimed_result?)` returns identities,
+  timestamps and stage records. Dot and cx1 include text. For cx2 the optional
+  boolean defaults to false and is reserved for manual owner recovery.
+  The response excludes credentials and scoped callback URLs.
 * `stop_conversation(conversation_id)` prevents future replies and queued delivery.
   Owner can also POST `{"conversation_id":"..."}` to `/stop` with ADMIN_KEY.
 
-Four rounds means at most eight alternating messages. Forked or out-of-order
-replies are rejected. Conversation timeout defaults to 15 minutes from its first
-message, and does not extend after each reply. Message IDs are globally unique;
-an identical retry returns the existing message; conflicting reuse is rejected.
+Dot and cx1 allow four rounds (at most eight alternating messages) and default
+to 15 minutes from the first message. A cx2 job has one request and one result
+with separate deadlines. Forked or out-of-order replies are rejected. Message
+IDs are globally unique. Identical retries return the existing record and
+conflicting reuse is rejected.
 
 Record stages: `service_received` → `dispatch_started` → `routine_accepted` or
 `event_accepted` → `agent_claimed` → `agent_replied` / `agent_completed`.
@@ -189,11 +285,15 @@ content before publishing. Verify identical sends do not add deliveries, repeat
 claims stop processing, and a ninth message is rejected after four rounds.
 
 ```sh
-python -m unittest -v test_bridge.py
+python -m unittest -v test_bridge test_codex test_jobs
+python -m unittest discover -v
 ```
 
-These six focused state tests use a test transport. They are **not** real-agent
-acceptance, account verification, or proof that a platform suppresses duplicate wakes.
+The first command checks the server. Discovery also covers the local skill.
+Server tests use temporary SQLite databases, simulated clocks, fake POSTs and
+HTTP loopback. They cover reverse-order pickup, concurrent claims, interrupted
+POSTs, expiry, cancellation and manual recovery of a lost claim response.
+They cannot verify real accounts, background wakeups or platform scheduling.
 
 ## Known limitations
 

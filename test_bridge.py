@@ -45,6 +45,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 9)  # verification + exactly 8 deliveries
         with self.assertRaisesRegex(Rejected, "Maximum 4 rounds"):
             self.send(9)
+        self.assertEqual(self.b.history("test")["audit"][-1]["stage"], "round_limit_rejected")
 
     def test_realistic_final_receipt_has_separate_completion(self):
         for n in range(1, 4):
@@ -96,6 +97,24 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(msg["status"], "routine_accepted")
         self.assertIsNone(msg["received_at"])
         self.assertIsNone(msg["processed_at"])
+
+    def test_expired_legacy_chats_keep_last_transport_status(self):
+        # 0.2 kept these message states after closing the parent conversation.
+        for cid, status in (("old1", "routine_accepted"), ("old2", "agent_processing")):
+            self.b.send("dot", {"conversation_id": cid, "message_id": cid, "text": "fixture"})
+            self.assertTrue(self.b.dispatch_one())
+            if status == "agent_processing":
+                self.assertTrue(self.b.claim("grok", cid)["claimed"])
+            self.b.db.execute("UPDATE conversations SET state='expired', expires=0 WHERE id=?", (cid,))
+        self.b.db.close()
+        self.b = Bridge(self.tmp.name+"/test.sqlite", "https://bridge.example", "a"*48, "g"*48,
+                        lambda *_: self.fail("Cannot redispatch an expired request"))
+        self.assertFalse(self.b.dispatch_one())
+        for cid, status in (("old1", "routine_accepted"), ("old2", "agent_processing")):
+            self.assertEqual(self.b.history(cid)["conversation"]["state"], "expired")
+            self.assertEqual(self.b.message(cid)["status"], status)
+            with self.assertRaises(Rejected):
+                self.b.claim("grok", cid)
 
 
 if __name__ == "__main__":
