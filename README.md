@@ -32,6 +32,31 @@ continuation. Each job had one request, one reply and one pickup. The
 unclassified fallback, authorized child dispatch and concurrent races were
 tested in isolation. Other routines may omit the outcome.
 
+### Managing Codex tasks with the 0.4.4 skill
+
+Ask Codex “Which of my Grok tasks are waiting for a reply, and which need
+my input?” The [task guide](skills/grok-x-research/references/tasks.md)
+covers short requests, long jobs, follow-ups and subscriptions in this chat.
+The 0.4.0 bridge and existing local records work unchanged.
+
+From the skill directory, use `python -I -B scripts/tasks.py list` for
+local handles. Codex can check bridge progress by exact conversation ID,
+pass only the routing and status metadata to `inspect` or `review`, and
+report each task independently. Missing evidence stays unverified.
+Counts describe retained records and observed messages, with subscription
+reservations listed separately. The bridge has no billing ledger.
+
+The script is read-only, including its cancellation check. After an explicit
+request, Codex uses the existing stop tool or subscription workflow for the
+verified target and reads back the result. Cancelling a bridge task cannot
+interrupt work already running inside the Bot. Local checks never poll,
+claim, send, schedule or clear anything on their own.
+
+Only when an owner explicitly requests totals across their own local chats,
+`summary --approved` reports aggregate counts. Return to each original chat
+for details or action. The inventory excludes Dot, other devices and cleaned
+records. Routing under one owner provides no multi-user access control.
+
 ### Public X evidence checks in the 0.4.1 skill
 
 For approved public research, the [Codex skill](skills/grok-x-research/SKILL.md)
