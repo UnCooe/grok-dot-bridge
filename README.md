@@ -1,5 +1,12 @@
 # Grok Bot ↔ ChatGPT Dot and Codex bridge
 
+**Local agent relay preview (0.5).** Connect independently authorized MCP
+clients to the same four tools. A client can start a task, check a mailbox,
+respond or retrieve an earlier result. An A2A 1.0 endpoint can process a
+request on arrival. Start with the [two-agent walkthrough](docs/relay.md)
+and [reproducible interop checks](acceptance/interop/README.md). The existing
+`python bridge.py` startup still serves the original clients only.
+
 Unofficial integration for an existing Grok Bot, Dot and optional Codex threads. One Python 3.11 service,
 SQLite, no model API, no shell/filesystem tools, no memory synchronization.
 

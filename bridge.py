@@ -254,7 +254,7 @@ class Bridge:
         now = time.time() if now is None else now
         # Only touch newly expiring conversations, preserving historical 0.2 records.
         self.db.execute("""UPDATE messages SET status='expired'
-                           WHERE status IN ('queued','awaiting_pickup','dispatching','routine_accepted',
+                           WHERE status IN ('queued','relay_queued','awaiting_pickup','dispatching','routine_accepted',
                                             'event_accepted','agent_processing','delivery_unknown')
                            AND conversation_id IN (SELECT id FROM conversations WHERE state='active' AND expires<=?)""",
                         (now,))
@@ -277,7 +277,7 @@ class Bridge:
             (receipt["reply_to"], receipt["conversation_id"], now, receipt["recipient"], receipt["id"])
         ).fetchone() is not None
 
-    def send(self, sender, args, *, scoped_request=None):
+    def send(self, sender, args, *, scoped_request=None, relay_queued=False):
         with self.operation() as now:
             mid, cid, text = (args.get(k) for k in ("message_id", "conversation_id", "text"))
             if not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", v) for v in (mid, cid)):
@@ -386,9 +386,12 @@ class Bridge:
                 if v2:
                     self.db.execute("UPDATE codex_job_v2 SET result_text=?,outcome=? WHERE conversation_id=?",
                                     (text, outcome, cid))
+            # A legacy-only worker must never send a relay job on rollback.
+            # The queue selector is internal, never a client argument.
+            initial = "relay_queued" if relay_queued else "queued"
             self.db.execute("INSERT INTO messages(id,conversation_id,sender,recipient,text,reply_to,sent_at,status,final,delivery_url,subscription_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                             (mid, cid, sender, recipient, None if v2 else text, parent_id, utc(now),
-                             "awaiting_pickup" if pickup else "queued", int(final),
+                             "awaiting_pickup" if pickup else initial, int(final),
                              sub["url"] if sub else None, sub["id"] if sub else None))
             if continuation:
                 self.audit(parent_id, "continuation_created", cid)
@@ -476,7 +479,7 @@ class Bridge:
             self.audit(mid, "agent_claimed")
             return {**self.message(mid), "claimed": True}
 
-    def finish(self, sender, mid):
+    def finish(self, sender, mid, *, close_continuation=False):
         with self.operation() as now:
             msg = self.message(mid)
             if not msg or msg["recipient"] != sender or not msg["received_at"]:
@@ -497,7 +500,9 @@ class Bridge:
                 raise Rejected("Message is no longer active")
             msg.update(status="completed", processed_at=utc(now))
             self.db.execute("UPDATE messages SET status='completed',processed_at=? WHERE id=?", (msg["processed_at"], mid))
-            self.db.execute("UPDATE conversations SET state='completed' WHERE id=?", (cid,))
+            close = close_continuation and msg.get("outcome") == "needs_input"
+            self.db.execute("UPDATE conversations SET state=? WHERE id=?",
+                            ("stopped" if close else "completed", cid))
             self.audit(mid, "agent_completed")
             return msg
 
@@ -514,7 +519,7 @@ class Bridge:
                 row = self.db.execute("SELECT state FROM conversations WHERE id=?", (cid,)).fetchone()
                 return {"conversation_id": cid, "stopped": bool(row and row[0] == "stopped")}
             self.db.execute("""UPDATE messages SET status='stopped' WHERE conversation_id=? AND
-                               status IN ('queued','awaiting_pickup','dispatching','routine_accepted',
+                               status IN ('queued','relay_queued','awaiting_pickup','dispatching','routine_accepted',
                                           'event_accepted','agent_processing','delivery_unknown')""", (cid,))
             self.audit(None, "conversation_stopped", cid)
             return {"conversation_id": cid, "stopped": True}
@@ -627,9 +632,12 @@ class Bridge:
                             (row["conversation_id"],))
         self.audit(row["id"], "failed", error)
 
+    def _next_delivery(self, now):
+        return self.db.execute("SELECT * FROM messages WHERE status='queued' AND next_attempt<=? ORDER BY rowid LIMIT 1", (now,)).fetchone()
+
     def dispatch_one(self):
         with self.operation() as now:
-            row = self.db.execute("SELECT * FROM messages WHERE status='queued' AND next_attempt<=? ORDER BY rowid LIMIT 1", (now,)).fetchone()
+            row = self._next_delivery(now)
             if not row:
                 return False
             mid = row["id"]
@@ -932,7 +940,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond({"error": "Invalid request"}, 400)
 
 
-def run():
+def configured_bridge(bridge_type=Bridge):
     load_env()
     os.umask(0o077)
     admin, grok = os.getenv("ADMIN_KEY", ""), os.getenv("GROK_KEY", "")
@@ -941,7 +949,10 @@ def run():
     base = os.environ["PUBLIC_BASE_URL"]
     if urlsplit(base).scheme != "https":
         raise SystemExit("PUBLIC_BASE_URL must be HTTPS")
-    bridge = Bridge(os.getenv("DB_PATH", "data/bridge.sqlite3"), base, admin, grok)
+    return bridge_type(os.getenv("DB_PATH", "data/bridge.sqlite3"), base, admin, grok)
+
+
+def serve(bridge):
     server = ThreadingHTTPServer((os.getenv("BIND_HOST", "127.0.0.1"), int(os.getenv("PORT", "8787"))), Handler)
     server.bridge = bridge
     def worker():
@@ -956,6 +967,10 @@ def run():
     threading.Thread(target=worker, daemon=True).start()
     print("grok-dot-bridge listening", flush=True)
     server.serve_forever()
+
+
+def run():
+    serve(configured_bridge())
 
 
 if __name__ == "__main__":
