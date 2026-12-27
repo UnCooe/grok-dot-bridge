@@ -43,7 +43,7 @@ Exit code zero prints a JSON summary. Keep assertions enabled. The run fails if 
 
 | Check | Evidence required |
 | --- | --- |
-| Receiver substitution | Each card advertises JSON-RPC 1.0. The same MCP client sends identical digits to both contacts. The returned artifact matches each receiver's own format. |
+| Receiver substitution | Each card advertises A2A 1.0 over JSON-RPC. The same MCP client sends identical digits to both contacts. The returned artifact matches each receiver's own format. |
 | Routing and retries | Two chats send identical text. The later Python request finishes first by relay timestamp. Both receiver logs show one execution each despite a repeated submission. |
 | Independent initiation | Two MCP identities each open a new task to the other and retrieve distinct replies. This is separate from the two A2A examples, which only respond. |
 | Access | Missing authentication, an unlisted contact, an automatic request to a mailbox, conflicting retry input, unrelated reads and replies, wrong or missing session, and a revoked grant are rejected. |

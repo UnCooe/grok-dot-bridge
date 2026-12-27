@@ -7,6 +7,11 @@ request on arrival. Start with the [two-agent walkthrough](docs/relay.md)
 and [reproducible interop checks](acceptance/interop/README.md). The existing
 `python bridge.py` startup still serves the original clients only.
 
+**What the 0.5 preview verified.** Cursor and Codex CLI each initiated a
+separate MCP mailbox task and retrieved the other client's answer. Both
+clients checked for mail on request. A separate [A2A test](docs/relay.md#what-the-trials-verified)
+used two automatically responding sample agents. Desktop wake-up remains unverified.
+
 Unofficial integration for an existing Grok Bot, Dot and optional Codex threads. One Python 3.11 service,
 SQLite, no model API, no shell/filesystem tools, no memory synchronization.
 

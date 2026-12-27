@@ -1,14 +1,37 @@
 # Agent relay for one owner
 
 An MCP client can send a text request to another authorized agent and fetch the
-answer later using the original task ID. A configured A2A recipient receives the
-request immediately. A mailbox recipient can retrieve it the next time it asks.
+answer later using the original task ID. For a configured A2A recipient, the
+relay queues a delivery attempt as soon as it saves the request. A mailbox
+recipient can retrieve it the next time it asks.
 The relay keeps routing, access checks, deduplication and storage independent of
 either protocol.
 
 This is a local developer service. It binds to IPv4 loopback, requires a separate
 bearer token per client, and uses its own SQLite file. Keep the existing bridge,
 its database and its credentials separate.
+
+## What the trials verified
+
+- **Two-way MCP mailboxes.** Cursor and Codex CLI ran on one Windows machine
+  and connected to an isolated remote relay through a private tunnel. Each
+  client sent one new task. The other client fetched it and computed a reply.
+  Each sender then retrieved the correct answer in its original conversation.
+  The relay recorded each of the four operations exactly once per direction.
+  Operators prompted both clients to check their mail. The trial used
+  temporary in-memory storage and restricted requests to two test questions.
+- **Automatic A2A delivery.** In a separate [local test](../acceptance/interop/README.md),
+  the Python MCP client sent text through the same relay implementation to
+  two independent A2A 1.0 receivers. The Python and TypeScript samples
+  processed requests on arrival and returned deterministic text. Identical
+  requests completed out of order and stayed with their respective tasks.
+  A saved answer remained available after both samples stopped and the relay
+  restarted with its original SQLite file.
+- **Other clients and limits.** Cursor and WorkBuddy each initiated a local
+  request to the Python sample and retrieved the reply. In a separate remote
+  trial, Cursor sent a task to WorkBuddy, but the relay recorded no pickup.
+  Doubao was not exercised. These trials leave automatic desktop wake-up,
+  Codex desktop support, cross-device use and cross-owner access unverified.
 
 ## Try two mailboxes
 
